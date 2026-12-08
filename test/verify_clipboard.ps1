@@ -54,10 +54,15 @@ for ($i = 1; $i -le 10; $i++) {
     Start-Sleep -Milliseconds 25
 }
 [ClipTest]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-Start-Sleep -Milliseconds 1500
+Start-Sleep -Milliseconds 2500
 
-# 按 Claude Code 的方式检查
-$img = [System.Windows.Forms.Clipboard]::GetImage()
+# 按 Claude Code 的方式检查(GetImage 偶发竞态,重试几次)
+$img = $null
+for ($i = 0; $i -lt 5; $i++) {
+    $img = [System.Windows.Forms.Clipboard]::GetImage()
+    if ($null -ne $img) { break }
+    Start-Sleep -Milliseconds 300
+}
 if ($null -eq $img) {
     Write-Host 'GetImage: FAILED (null)'
 } else {
@@ -74,3 +79,17 @@ if ($png -is [byte[]]) {
 } else {
     Write-Host "PNG format: $($png.GetType().Name)"
 }
+
+# 路径通道(Ctrl+V 用)
+$text = [System.Windows.Forms.Clipboard]::GetText()
+Write-Host "GetText: $text"
+if ($text -and (Test-Path -LiteralPath $text)) {
+    $fi = Get-Item -LiteralPath $text
+    Write-Host "text path exists: $($fi.Length) bytes"
+} else {
+    Write-Host 'text path: NOT FOUND'
+}
+
+$fd = [System.Windows.Forms.Clipboard]::GetFileDropList()
+Write-Host "FileDrop count: $($fd.Count)"
+if ($fd.Count -gt 0) { Write-Host "FileDrop[0]: $($fd[0])" }

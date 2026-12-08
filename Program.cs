@@ -11,6 +11,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -204,13 +205,12 @@ namespace AltAShot
         {
             try
             {
-                bool copied = CopyToClipboard(shot);
-
+                string savedPath = null;
                 if (Settings.AutoSave)
                 {
                     try
                     {
-                        SaveShot(shot);
+                        savedPath = SaveShot(shot);
                     }
                     catch (Exception ex)
                     {
@@ -218,10 +218,12 @@ namespace AltAShot
                     }
                 }
 
+                bool copied = CopyToClipboard(shot, savedPath);
+
                 if (!copied)
                 {
                     _tray.ShowBalloonTip(5000, "复制到剪贴板失败",
-                        "可能有其他程序正在占用剪贴板。可开启“截图后自动保存 PNG”避免丢失截图。",
+                        "可能有其他程序正在占用剪贴板。",
                         ToolTipIcon.Warning);
                 }
             }
@@ -231,20 +233,39 @@ namespace AltAShot
             }
         }
 
-        private static bool CopyToClipboard(Bitmap image)
+        private static bool CopyToClipboard(Bitmap image, string filePath)
         {
-            // 以 Win32 原生方式放置 CF_DIB + "PNG" 格式:
-            // Claude Code(Windows 下用 [Windows.Forms.Clipboard]::GetImage() 读取)、
-            // 浏览器、聊天软件等都能取到图片
+            // 以 Win32 原生方式同时放置:
+            //   CF_DIB + "PNG"     -> 图片(Claude Code 的 Alt+V、浏览器、聊天软件)
+            //   CF_UNICODETEXT/CF_HDROP -> 图片文件路径(终端 Ctrl+V,Claude 按路径读图)
             byte[] dib = BitmapToDib(image);
             byte[] png = BitmapToPng(image);
+            byte[] text = null;
+            byte[] fileDrop = null;
+            if (!string.IsNullOrEmpty(filePath))
+            {
+                text = Encoding.Unicode.GetBytes(filePath + "\0");
+                fileDrop = BuildFileDrop(filePath);
+            }
 
             for (int i = 0; i < 6; i++)
             {
-                if (NativeClipboard.TrySetImage(dib, png)) return true;
+                if (NativeClipboard.TrySetImage(dib, png, text, fileDrop)) return true;
                 Thread.Sleep(60);
             }
             return false;
+        }
+
+        // CF_HDROP:DROPFILES 结构(20 字节)+ UTF-16 文件列表(双 \0 结尾)
+        private static byte[] BuildFileDrop(string path)
+        {
+            byte[] files = Encoding.Unicode.GetBytes(path + "\0\0");
+            byte[] data = new byte[20 + files.Length];
+            BitConverter.GetBytes(20).CopyTo(data, 0);  // pFiles:文件列表偏移
+            BitConverter.GetBytes(0).CopyTo(data, 12);  // fNC = FALSE
+            BitConverter.GetBytes(1).CopyTo(data, 16);  // fWide = TRUE
+            Buffer.BlockCopy(files, 0, data, 20, files.Length);
+            return data;
         }
 
         private static byte[] BitmapToPng(Bitmap image)
@@ -709,6 +730,8 @@ namespace AltAShot
     // ------------------------------------------------------------
     internal static class NativeClipboard
     {
+        private const uint CF_UNICODETEXT = 13;
+        private const uint CF_HDROP = 15;
         private const uint CF_DIB = 8;
         private const uint GMEM_MOVEABLE = 0x0002;
 
@@ -739,16 +762,29 @@ namespace AltAShot
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr GlobalFree(IntPtr hMem);
 
-        public static bool TrySetImage(byte[] dib, byte[] png)
+        public static bool TrySetImage(byte[] dib, byte[] png, byte[] text, byte[] fileDrop)
         {
             IntPtr hDib = IntPtr.Zero;
             IntPtr hPng = IntPtr.Zero;
+            IntPtr hText = IntPtr.Zero;
+            IntPtr hDrop = IntPtr.Zero;
             bool opened = false;
             try
             {
                 hDib = AllocCopy(dib);
                 hPng = AllocCopy(png);
                 if (hDib == IntPtr.Zero || hPng == IntPtr.Zero) return false;
+
+                if (text != null)
+                {
+                    hText = AllocCopy(text);
+                    if (hText == IntPtr.Zero) return false;
+                }
+                if (fileDrop != null)
+                {
+                    hDrop = AllocCopy(fileDrop);
+                    if (hDrop == IntPtr.Zero) return false;
+                }
 
                 opened = OpenClipboard(IntPtr.Zero);
                 if (!opened) return false;
@@ -763,6 +799,16 @@ namespace AltAShot
                     hPng = IntPtr.Zero;
                 }
 
+                // 文件路径:终端 Ctrl+V / 文件拖放
+                if (hText != IntPtr.Zero && SetClipboardData(CF_UNICODETEXT, hText) != IntPtr.Zero)
+                {
+                    hText = IntPtr.Zero;
+                }
+                if (hDrop != IntPtr.Zero && SetClipboardData(CF_HDROP, hDrop) != IntPtr.Zero)
+                {
+                    hDrop = IntPtr.Zero;
+                }
+
                 return true;
             }
             finally
@@ -770,6 +816,8 @@ namespace AltAShot
                 if (opened) CloseClipboard();
                 if (hDib != IntPtr.Zero) GlobalFree(hDib);
                 if (hPng != IntPtr.Zero) GlobalFree(hPng);
+                if (hText != IntPtr.Zero) GlobalFree(hText);
+                if (hDrop != IntPtr.Zero) GlobalFree(hDrop);
             }
         }
 
@@ -800,11 +848,13 @@ namespace AltAShot
         {
             get
             {
+                // 默认开启:截图落盘后剪贴板才能提供图片路径(Ctrl+V 粘贴路径给 Claude)
                 using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RegPath))
                 {
-                    if (k == null) return false;
+                    if (k == null) return true;
                     object v = k.GetValue("AutoSave");
-                    return v != null && Convert.ToInt32(v) == 1;
+                    if (v == null) return true;
+                    return Convert.ToInt32(v) == 1;
                 }
             }
             set
