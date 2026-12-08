@@ -74,25 +74,33 @@ namespace AltAShot
         private ToolStripMenuItem _startupItem;
         private bool _hotkeyOk;
         private bool _capturing;
+        private uint _hotkeyMods;
+        private uint _hotkeyVk;
 
         public TrayApp()
         {
+            LoadHotkeySettings();
+
             _icon = AppIcon.Create(32);
             _hotkeyWindow = new HotkeyWindow();
             _hotkeyWindow.HotkeyPressed += OnHotkeyPressed;
 
             _tray = new NotifyIcon();
             _tray.Icon = _icon;
-            _tray.Text = "Alt+A 截图";
+            _tray.Text = "截图工具";
             _tray.Visible = true;
             _tray.DoubleClick += OnTrayDoubleClick;
 
             ContextMenuStrip menu = new ContextMenuStrip();
 
-            _captureItem = new ToolStripMenuItem("截图    Alt+A");
+            _captureItem = new ToolStripMenuItem("截图");
             _captureItem.Font = new Font(menu.Font, FontStyle.Bold);
             _captureItem.Click += OnCaptureClick;
             menu.Items.Add(_captureItem);
+
+            ToolStripMenuItem hotkeyItem = new ToolStripMenuItem("设置快捷键...");
+            hotkeyItem.Click += OnHotkeySettingsClick;
+            menu.Items.Add(hotkeyItem);
 
             menu.Items.Add(new ToolStripSeparator());
 
@@ -122,16 +130,85 @@ namespace AltAShot
             _tray.ContextMenuStrip = menu;
 
             TryRegisterHotkey();
+            UpdateHotkeyText();
             RepairStartupPath();
             ShowFirstRunTip();
         }
 
         // ---------- 热键 ----------
 
+        private void LoadHotkeySettings()
+        {
+            _hotkeyMods = Settings.HotkeyMods;
+            _hotkeyVk = Settings.HotkeyVk;
+            // 无配置或配置无效时回退默认 Alt+A
+            if ((_hotkeyMods & 0x000F) == 0 || _hotkeyVk == 0)
+            {
+                _hotkeyMods = NativeMethods.MOD_ALT;
+                _hotkeyVk = (uint)Keys.A;
+            }
+        }
+
+        private bool TryRegisterCurrent()
+        {
+            return NativeMethods.RegisterHotKey(_hotkeyWindow.Handle, HotkeyId,
+                _hotkeyMods | NativeMethods.MOD_NOREPEAT, _hotkeyVk);
+        }
+
         private void TryRegisterHotkey()
         {
-            _hotkeyOk = NativeMethods.RegisterHotKey(_hotkeyWindow.Handle, HotkeyId,
-                NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, (uint)Keys.A);
+            _hotkeyOk = TryRegisterCurrent();
+        }
+
+        private void UpdateHotkeyText()
+        {
+            string text = HotkeyText.Format(_hotkeyMods, _hotkeyVk);
+            _captureItem.Text = "截图    " + text;
+            _tray.Text = text + " 截图";
+        }
+
+        private void OnHotkeySettingsClick(object sender, EventArgs e)
+        {
+            using (HotkeyForm dlg = new HotkeyForm(_hotkeyMods, _hotkeyVk))
+            {
+                if (dlg.ShowDialog() != DialogResult.OK) return;
+                ApplyHotkey(dlg.Modifiers, dlg.VirtualKey);
+            }
+        }
+
+        private void ApplyHotkey(uint mods, uint vk)
+        {
+            uint oldMods = _hotkeyMods;
+            uint oldVk = _hotkeyVk;
+
+            if (_hotkeyOk)
+            {
+                NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, HotkeyId);
+                _hotkeyOk = false;
+            }
+
+            _hotkeyMods = mods;
+            _hotkeyVk = vk;
+            _hotkeyOk = TryRegisterCurrent();
+
+            if (!_hotkeyOk)
+            {
+                // 新组合被占用或系统保留:回滚旧组合
+                _hotkeyMods = oldMods;
+                _hotkeyVk = oldVk;
+                _hotkeyOk = TryRegisterCurrent();
+                _tray.ShowBalloonTip(5000, "快捷键不可用",
+                    HotkeyText.Format(mods, vk) + " 已被其他程序占用或系统保留,已恢复为 " +
+                    HotkeyText.Format(oldMods, oldVk) + "。",
+                    ToolTipIcon.Warning);
+                return;
+            }
+
+            Settings.HotkeyMods = mods;
+            Settings.HotkeyVk = vk;
+            UpdateHotkeyText();
+            _tray.ShowBalloonTip(3000, "快捷键已更新",
+                "按 " + HotkeyText.Format(mods, vk) + " 截图。", ToolTipIcon.Info);
         }
 
         private void OnMenuOpening(object sender, System.ComponentModel.CancelEventArgs e)
@@ -142,7 +219,8 @@ namespace AltAShot
                 TryRegisterHotkey();
                 if (_hotkeyOk)
                 {
-                    _tray.ShowBalloonTip(3000, "Alt+A 已恢复", "热键 Alt+A 现在可以使用了。", ToolTipIcon.Info);
+                    string hotkey = HotkeyText.Format(_hotkeyMods, _hotkeyVk);
+                    _tray.ShowBalloonTip(3000, "快捷键已恢复", "热键 " + hotkey + " 现在可以使用了。", ToolTipIcon.Info);
                 }
             }
         }
@@ -410,16 +488,17 @@ namespace AltAShot
 
             if (!seen || !_hotkeyOk)
             {
+                string hotkey = HotkeyText.Format(_hotkeyMods, _hotkeyVk);
                 if (_hotkeyOk)
                 {
-                    _tray.ShowBalloonTip(6000, "Alt+A 截图已就绪",
-                        "按 Alt+A 开始截图,双击托盘图标也可以。截图会自动复制到剪贴板。",
+                    _tray.ShowBalloonTip(6000, "截图工具已就绪",
+                        "按 " + hotkey + " 开始截图,双击托盘图标也可以。截图会复制到剪贴板并存一份 PNG。",
                         ToolTipIcon.Info);
                 }
                 else
                 {
-                    _tray.ShowBalloonTip(8000, "Alt+A 被其他程序占用",
-                        "常见于 QQ / 微信。可右键托盘图标直接截图;关闭占用程序后,右键托盘菜单即可恢复热键。",
+                    _tray.ShowBalloonTip(8000, hotkey + " 被其他程序占用",
+                        "常见于 QQ / 微信。可右键托盘图标直接截图,或用“设置快捷键...”换一个组合键。",
                         ToolTipIcon.Warning);
                 }
 
@@ -710,12 +789,178 @@ namespace AltAShot
     }
 
     // ------------------------------------------------------------
+    //  快捷键设置对话框(按键捕获)
+    // ------------------------------------------------------------
+    internal sealed class HotkeyForm : Form
+    {
+        private readonly Label _keyLabel;
+        private readonly Label _hint;
+        private uint _mods;
+        private uint _vk;
+
+        public uint Modifiers { get { return _mods; } }
+        public uint VirtualKey { get { return _vk; } }
+
+        public HotkeyForm(uint mods, uint vk)
+        {
+            _mods = mods;
+            _vk = vk;
+
+            float s = GetUiScale();
+
+            Text = "设置快捷键";
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(Scaled(380, s), Scaled(200, s));
+            Font = SystemFonts.MessageBoxFont;
+            KeyPreview = true;
+            TopMost = true;
+
+            Label title = new Label();
+            title.Text = "按下新的截图快捷键";
+            title.AutoSize = true;
+            title.Location = new Point(Scaled(16, s), Scaled(14, s));
+            Controls.Add(title);
+
+            _keyLabel = new Label();
+            _keyLabel.Text = HotkeyText.Format(_mods, _vk);
+            _keyLabel.Font = new Font(Font.FontFamily, 16f, FontStyle.Bold);
+            _keyLabel.TextAlign = ContentAlignment.MiddleCenter;
+            _keyLabel.BorderStyle = BorderStyle.FixedSingle;
+            _keyLabel.BackColor = Color.White;
+            _keyLabel.Location = new Point(Scaled(16, s), Scaled(44, s));
+            _keyLabel.Size = new Size(ClientSize.Width - Scaled(32, s), Scaled(58, s));
+            Controls.Add(_keyLabel);
+
+            _hint = new Label();
+            _hint.Text = "需包含 Ctrl / Alt / Shift / Win 中至少一个";
+            _hint.ForeColor = Color.DimGray;
+            _hint.AutoSize = false;
+            _hint.Location = new Point(Scaled(16, s), Scaled(110, s));
+            _hint.Size = new Size(ClientSize.Width - Scaled(32, s), Scaled(22, s));
+            Controls.Add(_hint);
+
+            Button ok = new Button();
+            ok.Text = "确定";
+            ok.DialogResult = DialogResult.OK;
+            ok.Location = new Point(ClientSize.Width - Scaled(174, s), Scaled(152, s));
+            ok.Size = new Size(Scaled(74, s), Scaled(30, s));
+            Controls.Add(ok);
+
+            Button cancel = new Button();
+            cancel.Text = "取消";
+            cancel.DialogResult = DialogResult.Cancel;
+            cancel.Location = new Point(ClientSize.Width - Scaled(92, s), Scaled(152, s));
+            cancel.Size = new Size(Scaled(74, s), Scaled(30, s));
+            Controls.Add(cancel);
+
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+
+            Keys key = e.KeyCode & Keys.KeyCode;
+            if (key == Keys.None || key == Keys.ProcessKey) return;
+            if (key == Keys.ControlKey || key == Keys.ShiftKey || key == Keys.Menu ||
+                key == Keys.LWin || key == Keys.RWin)
+                return;
+
+            uint mods = 0;
+            Keys mk = Control.ModifierKeys;
+            if ((mk & Keys.Control) != 0) mods |= NativeMethods.MOD_CONTROL;
+            if ((mk & Keys.Alt) != 0) mods |= NativeMethods.MOD_ALT;
+            if ((mk & Keys.Shift) != 0) mods |= NativeMethods.MOD_SHIFT;
+            if (IsWinKeyDown()) mods |= NativeMethods.MOD_WIN;
+
+            if (mods == 0)
+            {
+                if (key == Keys.Escape || key == Keys.Enter) return; // 交给对话框按钮
+                _hint.Text = "快捷键需包含 Ctrl / Alt / Shift / Win 至少一个";
+                _hint.ForeColor = Color.Red;
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                return;
+            }
+
+            _mods = mods;
+            _vk = (uint)key;
+            _keyLabel.Text = HotkeyText.Format(_mods, _vk);
+            _hint.Text = "需包含 Ctrl / Alt / Shift / Win 中至少一个";
+            _hint.ForeColor = Color.DimGray;
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+        }
+
+        private static bool IsWinKeyDown()
+        {
+            return (NativeMethods.GetAsyncKeyState(0x5B) & 0x8000) != 0 ||
+                   (NativeMethods.GetAsyncKeyState(0x5C) & 0x8000) != 0;
+        }
+
+        private static float GetUiScale()
+        {
+            IntPtr hdc = NativeMethods.GetDC(IntPtr.Zero);
+            int dpi = 96;
+            if (hdc != IntPtr.Zero)
+            {
+                dpi = NativeMethods.GetDeviceCaps(hdc, 88); // LOGPIXELSX
+                NativeMethods.ReleaseDC(IntPtr.Zero, hdc);
+            }
+            if (dpi <= 0) dpi = 96;
+            return dpi / 96f;
+        }
+
+        private static int Scaled(int value, float scale)
+        {
+            return (int)Math.Round(value * scale);
+        }
+    }
+
+    // ------------------------------------------------------------
+    //  快捷键显示文本
+    // ------------------------------------------------------------
+    internal static class HotkeyText
+    {
+        public static string Format(uint mods, uint vk)
+        {
+            StringBuilder sb = new StringBuilder();
+            if ((mods & NativeMethods.MOD_CONTROL) != 0) sb.Append("Ctrl+");
+            if ((mods & NativeMethods.MOD_ALT) != 0) sb.Append("Alt+");
+            if ((mods & NativeMethods.MOD_SHIFT) != 0) sb.Append("Shift+");
+            if ((mods & NativeMethods.MOD_WIN) != 0) sb.Append("Win+");
+            sb.Append(KeyName(vk));
+            return sb.ToString();
+        }
+
+        public static string KeyName(uint vk)
+        {
+            if (vk >= (uint)Keys.A && vk <= (uint)Keys.Z)
+                return ((char)vk).ToString();
+            if (vk >= (uint)Keys.D0 && vk <= (uint)Keys.D9)
+                return ((char)('0' + (vk - (uint)Keys.D0))).ToString();
+            if (vk >= (uint)Keys.NumPad0 && vk <= (uint)Keys.NumPad9)
+                return "Num" + (vk - (uint)Keys.NumPad0);
+            return ((Keys)vk).ToString();
+        }
+    }
+
+    // ------------------------------------------------------------
     //  Native 调用
     // ------------------------------------------------------------
     internal static class NativeMethods
     {
         public const int WM_HOTKEY = 0x0312;
         public const uint MOD_ALT = 0x0001;
+        public const uint MOD_CONTROL = 0x0002;
+        public const uint MOD_SHIFT = 0x0004;
+        public const uint MOD_WIN = 0x0008;
         public const uint MOD_NOREPEAT = 0x4000;
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -723,6 +968,18 @@ namespace AltAShot
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll")]
+        public static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
     }
 
     // ------------------------------------------------------------
@@ -843,6 +1100,48 @@ namespace AltAShot
     internal static class Settings
     {
         public const string RegPath = @"Software\AltAShot";
+
+        // 快捷键修饰键(MOD_ALT / MOD_CONTROL / MOD_SHIFT / MOD_WIN 组合)
+        public static uint HotkeyMods
+        {
+            get
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RegPath))
+                {
+                    if (k == null) return 0;
+                    object v = k.GetValue("HotkeyMods");
+                    return v == null ? 0u : (uint)Convert.ToInt32(v);
+                }
+            }
+            set
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RegPath))
+                {
+                    k.SetValue("HotkeyMods", (int)value, RegistryValueKind.DWord);
+                }
+            }
+        }
+
+        // 主键虚拟键码(VK_A = 0x41)
+        public static uint HotkeyVk
+        {
+            get
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RegPath))
+                {
+                    if (k == null) return 0;
+                    object v = k.GetValue("HotkeyVk");
+                    return v == null ? 0u : (uint)Convert.ToInt32(v);
+                }
+            }
+            set
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RegPath))
+                {
+                    k.SetValue("HotkeyVk", (int)value, RegistryValueKind.DWord);
+                }
+            }
+        }
 
         public static bool AutoSave
         {
